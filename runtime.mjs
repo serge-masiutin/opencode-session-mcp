@@ -288,8 +288,11 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
         const available = enabledServers(session.permissions ?? [], servers)
         const unavailable = requested.filter((name) => !available.includes(name))
         if (unavailable.length > 0) {
-          throw new Error(`Недоступны в этой сессии: ${unavailable.join(', ')}. Доступны: ${available.join(', ') || 'нет'}. `
-            + 'Включить MCP можно инструментом mcp_session или в окне /mcp-session.')
+          const isSubagent = session.parentID !== undefined && session.parentID !== null
+          const hint = isSubagent
+            ? 'MCP сабагенту выдаёт родитель через mcp_subagents.'
+            : 'Включить MCP можно инструментом mcp_session или в окне /mcp-session.'
+          throw new Error(`Недоступны в этой сессии: ${unavailable.join(', ')}. Доступны: ${available.join(', ') || 'нет'}. ${hint}`)
         }
         subagentServers.set(context.sessionID, servers.filter((name) => requested.includes(name)))
         return { content: requested.length > 0 ? `Следующие сабагенты получат MCP: ${requested.join(', ')}.` : 'Следующие сабагенты будут без MCP.' }

@@ -307,6 +307,17 @@ test('subagents receive no MCP by default and only the selected parent MCP on fi
   assert.deepEqual(enabledServers(h.sessions.get('next-child').permissions, ['alpha', 'beta']), ['alpha'])
 })
 
+test('mcp_subagents error in a subagent points to the parent, not mcp_session', async (t) => {
+  const h = await host(t)
+  const error = await h.tools.get('mcp_subagents').execute({ servers: ['beta'] }, { sessionID: 'child' }).then(
+    () => assert.fail('ожидалась ошибка'),
+    (caught) => caught,
+  )
+  assert.match(error.message, /Недоступны/)
+  assert.match(error.message, /родитель/)
+  assert.doesNotMatch(error.message, /mcp_session/)
+})
+
 test('catalog growth denies new descendants despite an old session prefix allow', async (t) => {
   const h = await host(t)
   await h.api.setEnabled('one', 'alpha', true)
