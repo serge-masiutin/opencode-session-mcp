@@ -160,15 +160,28 @@ test('a reload failure after permissions were written reports the server as actu
   assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
 })
 
-test('a failure while disabling says the permissions were removed', async (t) => {
+test('a failure while disabling says the permissions may have been removed', async (t) => {
   const h = await host(t)
   await h.api.setEnabled('one', 'alpha', true)
   h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
   await assert.rejects(callSession(h, { disable: ['alpha'] }), (error) => {
-    assert.match(error.message, /Права на alpha сняты, отключение не завершено/)
+    assert.match(error.message, /Права на alpha могли быть сняты, отключение не завершено/)
     assert.doesNotMatch(error.message, /могли быть применены/)
     return true
   })
+})
+
+test('a session.update failure while disabling does not claim the permissions were removed', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  h.ctx.session.update = async () => { throw new Error('update failed') }
+  await assert.rejects(callSession(h, { disable: ['alpha'] }), (error) => {
+    assert.match(error.message, /Права на alpha могли быть сняты, отключение не завершено/)
+    assert.match(error.message, /Сейчас включены в правах сессии: alpha/)
+    assert.equal(error.cause.message, 'update failed')
+    return true
+  })
+  assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
 })
 
 test('a failure while restoring the connection says the permissions did not change', async (t) => {

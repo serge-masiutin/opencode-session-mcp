@@ -327,7 +327,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
 
   /** Что известно о правах сервера, на котором оборвался цикл: зависит от фазы, в которой случился сбой. */
   function failureEffect(phase, cause, name) {
-    if (phase === 'disable') return `Права на ${name} сняты, отключение не завершено.`
+    if (phase === 'disable') return `Права на ${name} могли быть сняты, отключение не завершено.`
     if (phase === 'enable') return `Права на ${name} могли быть применены, а подключение не выполнено.`
     if (cause instanceof ServerNotEnabledError) return `Сервер ${name} не восстановлен: его выключили в этой сессии во время вызова.`
     return `Права на ${name} не менялись, восстановить подключение не удалось.`

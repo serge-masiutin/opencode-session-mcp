@@ -4,6 +4,7 @@
 
 const LIST_RESOURCES = 'opencode_list_mcp_resources'
 const READ_RESOURCE = 'opencode_read_mcp_resource'
+// Инструменты OpenCode и плагина, которые не должна захватывать маска `${namespace}_*`.
 const BUILTIN_TOOLS = [
   LIST_RESOURCES, READ_RESOURCE, 'opencode_models',
   'opencode_session_move', 'opencode_session_rename',
@@ -22,7 +23,7 @@ export function validateServers(servers) {
   for (const server of servers) {
     if (/[*?]/.test(server)) throw new Error(`MCP server name contains permission wildcards: ${server}`)
     const namespace = namespaceOf(server)
-    // Запрещаем только префиксы, чьё правило `${namespace}_*` захватит встроенный инструмент.
+    // Запрещаем пространства имён, чья маска `${namespace}_*` захватит инструмент из BUILTIN_TOOLS.
     if (BUILTIN_TOOLS.some((action) => action.startsWith(`${namespace}_`))) {
       throw new Error(`MCP namespace is reserved for OpenCode tools: ${server}`)
     }
