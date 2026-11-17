@@ -78,11 +78,10 @@ test('colliding namespaces and permission wildcard names fail loudly', () => {
   }
 })
 
-test('namespaces capturing the plugin tools and confirmation action are reserved', () => {
-  for (const name of ['mcp', 'mcp_session', 'mcp.session']) {
-    assert.throws(() => validateServers([name]), /reserved/, name)
-  }
-  assert.doesNotThrow(() => validateServers(['mcp_other', 'mcpx', 'mcp_subagents']))
+test('namespaces capturing the plugin tools are reserved', () => {
+  // Правило `mcp_*` захватило бы инструменты mcp_session и mcp_subagents.
+  assert.throws(() => validateServers(['mcp']), /reserved/)
+  assert.doesNotThrow(() => validateServers(['mcp_other', 'mcpx', 'mcp_session', 'mcp_subagents']))
 })
 
 test('opencode_console is isolated without changing built-in resource tool permissions', () => {

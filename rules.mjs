@@ -4,13 +4,11 @@
 
 const LIST_RESOURCES = 'opencode_list_mcp_resources'
 const READ_RESOURCE = 'opencode_read_mcp_resource'
-/** Action запроса подтверждения, который инструмент `mcp_session` показывает перед включением сервера. */
-export const ENABLE_ACTION = 'mcp_session_enable'
 const BUILTIN_TOOLS = [
   LIST_RESOURCES, READ_RESOURCE, 'opencode_models',
   'opencode_session_move', 'opencode_session_rename',
   'opencode_worktree_create', 'opencode_worktree_list', 'opencode_worktree_remove',
-  'mcp_session', 'mcp_subagents', ENABLE_ACTION,
+  'mcp_session', 'mcp_subagents',
 ]
 
 /** Пространство имён MCP-инструментов, как его строит OpenCode (`Zd` в 2.2.0). */
@@ -61,11 +59,6 @@ export function isManagedRule(rule, servers) {
   if (rule.action === LIST_RESOURCES) return servers.includes(rule.resource)
   if (rule.action === READ_RESOURCE) return servers.some((server) => rule.resource === `${server}:*`)
   return rule.resource === '*' && servers.some((server) => rule.action === `${namespaceOf(server)}_*`)
-}
-
-/** Правило `ask` для включения MCP агентом. Добавляется последним, чтобы широкие allow агента его не перекрыли. */
-export function enableConfirmationRule() {
-  return { action: ENABLE_ACTION, resource: '*', effect: 'ask' }
 }
 
 /** Серверы, включённые в сессии. Источник правды — права сессии, отдельного состояния нет. */

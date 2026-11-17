@@ -21,9 +21,11 @@ const provider = createServer(async (req, res) => {
   const lastTool = input.messages.findLastIndex((message) => message.role === 'tool')
   const firstStep = lastUser > lastTool && (input.tools ?? []).some((tool) => tool.function?.name === 'execute')
   const choose = firstStep && JSON.stringify(input.messages[lastUser]).includes('CHOOSE_ALPHA')
-  const toolName = choose ? 'mcp_subagents' : 'execute'
+  const enable = firstStep && JSON.stringify(input.messages[lastUser]).includes('ENABLE_ALPHA')
+  const disable = firstStep && JSON.stringify(input.messages[lastUser]).includes('DISABLE_ALPHA')
+  const toolName = enable || disable ? 'mcp_session' : choose ? 'mcp_subagents' : 'execute'
   const searchQuery = JSON.stringify(input.messages[lastUser]).includes('CONSOLE') ? 'opencode_console' : 'alpha'
-  const args = choose ? { servers: ['alpha'] } : { code: `return search({ query: ${JSON.stringify(searchQuery)}, limit: 100 })` }
+  const args = enable ? { enable: ['alpha'] } : disable ? { disable: ['alpha'] } : choose ? { servers: ['alpha'] } : { code: `return search({ query: ${JSON.stringify(searchQuery)}, limit: 100 })` }
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const chunk = (delta, finish_reason, usage) => ({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta, finish_reason }], ...(usage === undefined ? {} : { usage }) })
   const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
@@ -83,6 +85,26 @@ async function turn(sessionID, text) {
   // Поиск opencode_console также возвращает встроенные tools.opencode.* — это не MCP фикстуры.
   return result.items.map((item) => item.path).filter((path) => !path.startsWith('tools.opencode.'))
 }
+const alphaEnabled = async (sessionID) => (await rpc('state', { sessionID })).output.servers.find((s) => s.name === 'alpha').enabled
+// Модель вызывает mcp_session: сервер меняет состояние сразу. Возвращает результат вызова.
+async function promptMcpSession(sessionID, text, count) {
+  await api(`/api/session/${sessionID}/prompt`, { text })
+  const parts = await until(async () => (await api(`/api/session/${sessionID}/context`)).data
+    .flatMap((message) => message.type === 'assistant' ? message.content : [])
+    .filter((part) => part.type === 'tool' && part.name === 'mcp_session' && ['completed', 'error'].includes(part.state.status)), (found) => found.length >= count)
+  return parts[count - 1]
+}
+async function agentToggleScenario() {
+  const sessionID = await create()
+  assert.equal(await alphaEnabled(sessionID), false)
+  const enabled = await promptMcpSession(sessionID, 'ENABLE_ALPHA', 1)
+  assert.equal(enabled.state.status, 'completed', JSON.stringify(enabled.state))
+  assert.equal(await alphaEnabled(sessionID), true)
+  assert.equal((await rpc('state', { sessionID })).output.servers.find((s) => s.name === 'alpha').status, 'connected')
+  const disabled = await promptMcpSession(sessionID, 'DISABLE_ALPHA', 2)
+  assert.equal(disabled.state.status, 'completed', JSON.stringify(disabled.state))
+  assert.equal(await alphaEnabled(sessionID), false)
+}
 try {
   await until(async () => { try { return await api('/api/info') } catch { if (server.exitCode !== null) throw new Error('Fixture server exited'); return undefined } }, Boolean)
   const one = await create()
@@ -109,7 +131,8 @@ try {
   assert.deepEqual(await turn(childWithout, 'CONSOLE_OTHER_SESSION'), [])
   await rpc('set', { sessionID: one, server: 'opencode_console', enabled: false })
   assert.deepEqual(await turn(one, 'CONSOLE_DISABLED'), [])
-  console.log(`PASSED (${mode}): default-off, session isolation, child opt-in, prefix isolation, last-holder disconnect`)
+  await agentToggleScenario()
+  console.log(`PASSED (${mode}): default-off, session isolation, child opt-in, prefix isolation, last-holder disconnect, agent enable/disable via mcp_session`)
 } catch (error) {
   console.error('Fixture tool names:', requests.map((request) => (request.tools ?? []).map((tool) => tool.function?.name ?? tool.name)))
   await writeFile(join(root, 'server.log'), log.replace(/server password \S+/g, 'server password [REDACTED]'), { mode: 0o600 })

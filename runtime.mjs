@@ -1,7 +1,7 @@
 import { appendFile, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { ENABLE_ACTION, defaultDenyRules, enableConfirmationRule, enabledServers, toggled, validateServers, withEnabled } from './rules.mjs'
+import { defaultDenyRules, enabledServers, toggled, validateServers, withEnabled } from './rules.mjs'
 
 const LOG_DIR = join(homedir(), '.local/share/opencode/session-mcp')
 const CONNECT_TIMEOUT_MS = 60_000
@@ -18,8 +18,11 @@ export class ServerNotEnabledError extends Error {}
  *   сессии allow/deny для всех серверов, а `reconcileCatalog` обновляет их при смене каталога.
  *   Правила сессии применяются после правил агента, последнее совпавшее побеждает.
  * - Второй рубеж: всем агентам добавляется запрет на инструменты и ресурсы каждого MCP-сервера.
- *   Он строится по текущему списку серверов, когда OpenCode сам пересобирает агентов. Плагин не вызывает
- *   `ctx.agent.reload()`: тот публикует agent.updated без location, и Desktop теряет список агентов.
+ *   Это не гарантия: OpenCode добавляет правила конфига (`permissions`, `agents.<id>.permissions`) после
+ *   agent.transform, и `* * allow` из конфига перекрывает эти запреты. Изоляцию обеспечивают правила сессии,
+ *   которые применяются после правил агента. Запреты строятся по текущему списку серверов, когда OpenCode
+ *   сам пересобирает агентов. Плагин не вызывает `ctx.agent.reload()`: тот публикует agent.updated без
+ *   location, и Desktop теряет список агентов.
  * - `setEnabled` пишет разрешения в permissions сессии и подключает сервер. Подключение общее для
  *   каталога (location), но другие сессии его не видят: каталог Code Mode и <mcp_instructions>
  *   фильтруются по правам сессии.
@@ -68,8 +71,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
 
   registrations.push(await ctx.agent.transform((editor) => {
     const deny = defaultDenyRules(servers)
-    // Правило ask идёт последним: широкие allow агента (`* *`) иначе пропустили бы включение без вопроса.
-    for (const agent of editor.list()) editor.update(agent.id, (draft) => { draft.permissions.push(...deny, enableConfirmationRule()) })
+    for (const agent of editor.list()) editor.update(agent.id, (draft) => { draft.permissions.push(...deny) })
   }))
 
   async function statuses() {
@@ -287,7 +289,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
         const unavailable = requested.filter((name) => !available.includes(name))
         if (unavailable.length > 0) {
           throw new Error(`Недоступны в этой сессии: ${unavailable.join(', ')}. Доступны: ${available.join(', ') || 'нет'}. `
-            + 'Включить MCP можно инструментом mcp_session (после подтверждения пользователя) или в окне /mcp-session.')
+            + 'Включить MCP можно инструментом mcp_session или в окне /mcp-session.')
         }
         subagentServers.set(context.sessionID, servers.filter((name) => requested.includes(name)))
         return { content: requested.length > 0 ? `Следующие сабагенты получат MCP: ${requested.join(', ')}.` : 'Следующие сабагенты будут без MCP.' }
@@ -297,8 +299,8 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
       name: 'mcp_session',
       options: { codemode: false },
       description: 'Включить или выключить MCP-серверы в твоей сессии. Вызывай, когда пользователь попросил включить или выключить MCP, '
-        + 'а также когда задаче нужен сервер, которого нет в каталоге инструментов: в этом случае сначала спроси пользователя. '
-        + 'Включение требует подтверждения пользователя: OpenCode покажет ему запрос, и без согласия сервер не включится. Выключение подтверждения не требует. '
+        + 'а также когда задаче нужен сервер, которого нет в каталоге инструментов. После включения скажи пользователю, какие серверы включил. '
+        + 'Ненужные серверы выключай. '
         + 'Вызов без enable и disable (или с пустыми списками) ничего не меняет и возвращает все серверы с состоянием: так узнают доступные имена. '
         + 'Работает только в корневой сессии; сабагентам MCP выдаёт родитель через mcp_subagents.',
       input: {
@@ -323,10 +325,15 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     return items.map((item) => `- ${item.name}: ${item.enabled ? 'включён' : 'выключен'}, ${formatStatus(item)}`).join('\n')
   }
 
-  /**
-   * Реализация `mcp_session`. Подтверждение пользователя запрашивается до очереди сессии, чтобы ожидание ответа
-   * не блокировало другие переключения. Отказ `permission.assert` пробрасывается как есть.
-   */
+  /** Что известно о правах сервера, на котором оборвался цикл: зависит от фазы, в которой случился сбой. */
+  function failureEffect(phase, cause, name) {
+    if (phase === 'disable') return `Права на ${name} сняты, отключение не завершено.`
+    if (phase === 'enable') return `Права на ${name} могли быть применены, а подключение не выполнено.`
+    if (cause instanceof ServerNotEnabledError) return `Сервер ${name} не восстановлен: его выключили в этой сессии во время вызова.`
+    return `Права на ${name} не менялись, восстановить подключение не удалось.`
+  }
+
+  /** Реализация `mcp_session`: включает и выключает серверы в корневой сессии. */
   async function changeSessionServers(context, enable, disable) {
     await readyCatalog()
     const { sessionID } = context
@@ -347,34 +354,28 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     }
 
     const newlyEnabled = enable.filter((name) => !before.includes(name))
-    if (newlyEnabled.length > 0) {
-      await ctx.permission.assert({
-        sessionID,
-        agent: context.agent,
-        action: ENABLE_ACTION,
-        resources: newlyEnabled,
-        source: { type: 'tool', messageID: context.messageID, id: context.id },
-      })
-    }
-
     const alreadyEnabled = enable.filter((name) => before.includes(name))
     const disabled = []
     const enabledNow = []
     let current = null
+    let phase = null
     try {
       for (const name of disable) {
         current = name
+        phase = 'disable'
         await setEnabled(sessionID, name, false)
         disabled.push(name)
       }
       for (const name of newlyEnabled) {
         current = name
+        phase = 'enable'
         await setEnabled(sessionID, name, true)
         enabledNow.push(name)
       }
-      // Права уже `allow`, но держателя может не быть (сбой подключения, перезапуск): возвращаем его без подтверждения.
+      // Права уже `allow`, но держателя может не быть (сбой подключения, перезапуск): возвращаем его.
       for (const name of alreadyEnabled) {
         current = name
+        phase = 'restore'
         await restore(sessionID, name)
       }
     } catch (cause) {
@@ -388,7 +389,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
       }
       const reason = cause instanceof Error ? cause.message : String(cause)
       const base = `Сбой на сервере ${current}: ${reason}. ` +
-        `Права на ${current} могли быть применены, а подключение не выполнено. ` +
+        `${failureEffect(phase, cause, current)} ` +
         `Выключены до сбоя: ${disabled.join(', ') || 'нет'}. Включены до сбоя: ${enabledNow.join(', ') || 'нет'}.`
       if (rereadError !== undefined) {
         throw new AggregateError(
@@ -407,7 +408,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     const lines = []
     if (newlyEnabled.length > 0) lines.push(`Включены: ${newlyEnabled.join(', ')}.`)
     if (disable.length > 0) lines.push(`Выключены: ${disable.join(', ')}.`)
-    if (alreadyEnabled.length > 0) lines.push(`Уже были включены, подключение проверено: ${alreadyEnabled.join(', ')}.`)
+    if (alreadyEnabled.length > 0) lines.push(`Уже были включены; статус подключения ниже: ${alreadyEnabled.join(', ')}.`)
     lines.push(formatServers(touched))
     if (waited.length > 0) lines.push('Инструменты подключённых серверов появятся в каталоге сессии после подключения; в этом ответе их наличие не проверено.')
     return lines.join('\n')

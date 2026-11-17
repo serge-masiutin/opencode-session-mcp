@@ -23,16 +23,8 @@ async function host(t, { connectTimeoutMs, brokenLog = false, subscribe } = {}) 
   let agentReloads = 0
   const agents = new Map([['build', { id: 'build', permissions: [] }]])
   const agentEditor = { list: () => [...agents.values()], update: (id, change) => change(agents.get(id)) }
-  const assertCalls = []
-  const permissionState = { reject: null }
   const ctx = {
     location: { directory: '/fixture' },
-    permission: {
-      assert: async (input) => {
-        assertCalls.push(structuredClone(input))
-        if (permissionState.reject !== null) throw permissionState.reject
-      },
-    },
     storage: { get: async (key) => storage.get(key), set: async (key, value) => storage.set(key, value) },
     mcp: {
       transform: async (callback) => { transform = callback; callback(editor); return { dispose() {} } },
@@ -59,7 +51,7 @@ async function host(t, { connectTimeoutMs, brokenLog = false, subscribe } = {}) 
   const plugin = await setup(ctx, logDir, { connectTimeoutMs })
   t.after(() => plugin.cleanup())
   return {
-    ...plugin, configurations, sessions, hooks, tools, ctx, folder, histories, agents, assertCalls, permissionState,
+    ...plugin, configurations, sessions, hooks, tools, ctx, folder, histories, agents,
     readLog: () => readFile(join(folder, 'plugin.log'), 'utf8'),
     agentReloads: () => agentReloads,
     transformAgents: () => agentTransform(agentEditor),
@@ -80,20 +72,10 @@ test('agent transform denies every server after the catalog loads', async (t) =>
   h.agents.get('build').permissions = []
   h.transformAgents()
   const denied = h.agents.get('build').permissions.filter((r) => r.effect === 'deny')
-  // Все правила, кроме подтверждения включения, — запреты.
-  assert.equal(denied.length, h.agents.get('build').permissions.length - 1)
+  assert.equal(denied.length, h.agents.get('build').permissions.length)
   for (const server of ['alpha', 'beta', 'gamma']) {
     assert.ok(denied.some((r) => r.action === `${server}_*`), `no deny rule for ${server}`)
   }
-})
-
-test('agent transform appends the enable confirmation rule last', async (t) => {
-  const h = await host(t)
-  h.agents.get('build').permissions = [{ action: '*', resource: '*', effect: 'allow' }]
-  h.transformAgents()
-  const rules = h.agents.get('build').permissions
-  assert.deepEqual(rules.at(-1), { action: 'mcp_session_enable', resource: '*', effect: 'ask' })
-  assert.ok(rules.some((r) => r.action === 'alpha_*' && r.effect === 'deny'))
 })
 
 const sessionTool = (h) => h.tools.get('mcp_session')
@@ -109,13 +91,9 @@ test('mcp_session uses strict input and is not exposed to Code Mode', async (t) 
   assert.equal(tool.input.properties.disable.items.minLength, 1)
 })
 
-test('mcp_session asks for confirmation, then enables and holds the new servers', async (t) => {
+test('mcp_session enables and holds the new servers', async (t) => {
   const h = await host(t)
   const { content } = await callSession(h, { enable: ['alpha', 'beta'] })
-  assert.deepEqual(h.assertCalls, [{
-    sessionID: 'one', agent: 'build', action: 'mcp_session_enable', resources: ['alpha', 'beta'],
-    source: { type: 'tool', messageID: 'msg-1', id: 'call-1' },
-  }])
   assert.deepEqual(enabledIn(h, 'one'), ['alpha', 'beta'])
   assert.equal(h.configurations.get('alpha').disabled, false)
   assert.match(content, /Включены: alpha, beta/)
@@ -123,28 +101,18 @@ test('mcp_session asks for confirmation, then enables and holds the new servers'
   assert.match(content, /не проверено/)
 })
 
-test('a rejected confirmation propagates and leaves permissions untouched', async (t) => {
-  const h = await host(t)
-  h.permissionState.reject = new Error('user rejected')
-  await assert.rejects(callSession(h, { enable: ['alpha'] }), /user rejected/)
-  assert.equal(h.assertCalls.length, 1)
-  assert.deepEqual(h.sessions.get('one').permissions, [])
-  assert.equal(h.configurations.get('alpha').disabled, true)
-})
-
-test('disabling and re-enabling an already enabled server needs no confirmation', async (t) => {
+test('disabling and re-enabling an already enabled server in one call', async (t) => {
   const h = await host(t)
   await h.api.setEnabled('one', 'alpha', true)
   await h.api.setEnabled('one', 'beta', true)
   const { content } = await callSession(h, { enable: ['alpha'], disable: ['beta'] })
-  assert.equal(h.assertCalls.length, 0)
   assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
-  assert.match(content, /Уже были включены.*: alpha/)
+  assert.match(content, /Уже были включены; статус подключения ниже: alpha/)
   assert.match(content, /Выключены: beta/)
   assert.equal(h.configurations.get('beta').disabled, true)
 })
 
-test('re-enabling an allowed server without a holder restores it without confirmation', async (t) => {
+test('re-enabling an allowed server without a holder restores it', async (t) => {
   const h = await host(t)
   const reload = h.ctx.mcp.reload
   h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
@@ -153,11 +121,9 @@ test('re-enabling an allowed server without a holder restores it without confirm
   // Права остались allow, держателя нет: сервер выключен в каталоге.
   assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
   assert.equal(h.configurations.get('alpha').disabled, true)
-  h.assertCalls.length = 0
   const { content } = await callSession(h, { enable: ['alpha'] })
-  assert.equal(h.assertCalls.length, 0)
   assert.equal(h.configurations.get('alpha').disabled, false)
-  assert.match(content, /Уже были включены.*: alpha/)
+  assert.match(content, /Уже были включены; статус подключения ниже: alpha/)
   assert.match(content, /alpha: включён, connected/)
 })
 
@@ -194,17 +160,63 @@ test('a reload failure after permissions were written reports the server as actu
   assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
 })
 
-test('only servers that are actually being enabled are confirmed', async (t) => {
+test('a failure while disabling says the permissions were removed', async (t) => {
   const h = await host(t)
   await h.api.setEnabled('one', 'alpha', true)
-  await callSession(h, { enable: ['alpha', 'beta'] })
-  assert.deepEqual(h.assertCalls.map((call) => call.resources), [['beta']])
+  h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
+  await assert.rejects(callSession(h, { disable: ['alpha'] }), (error) => {
+    assert.match(error.message, /Права на alpha сняты, отключение не завершено/)
+    assert.doesNotMatch(error.message, /могли быть применены/)
+    return true
+  })
+})
+
+test('a failure while restoring the connection says the permissions did not change', async (t) => {
+  const h = await host(t)
+  h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
+  await assert.rejects(callSession(h, { enable: ['alpha'] }), /reload failed/)
+  await assert.rejects(callSession(h, { enable: ['alpha'] }), (error) => {
+    assert.match(error.message, /Права на alpha не менялись, восстановить подключение не удалось/)
+    return true
+  })
+})
+
+test('a server disabled while the call runs is reported as not restored', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  const update = h.ctx.session.update
+  h.ctx.session.update = async (input) => {
+    const result = await update(input)
+    // Пока включается beta, alpha выключают в этой же сессии.
+    h.sessions.get('one').permissions = withEnabled(h.sessions.get('one').permissions, ['beta'], ['alpha', 'beta'])
+    return result
+  }
+  await assert.rejects(callSession(h, { enable: ['alpha', 'beta'] }), (error) => {
+    assert.match(error.message, /Сервер alpha не восстановлен: его выключили в этой сессии во время вызова/)
+    assert.ok(error.cause instanceof ServerNotEnabledError)
+    return true
+  })
+})
+
+test('a failure whose permissions cannot be reread is reported as an AggregateError', async (t) => {
+  const h = await host(t)
+  h.ctx.session.update = async () => {
+    h.ctx.session.get = async () => { throw new Error('get failed') }
+    throw new Error('update failed')
+  }
+  await assert.rejects(callSession(h, { enable: ['alpha'] }), (error) => {
+    assert.ok(error instanceof AggregateError)
+    assert.deepEqual(error.errors.map((item) => item.message), ['update failed', 'get failed'])
+    assert.equal(error.cause.message, 'update failed')
+    assert.match(error.message, /Сбой на сервере alpha: update failed/)
+    assert.match(error.message, /Фактические права сессии перечитать не удалось: get failed/)
+    return true
+  })
 })
 
 test('mcp_session is rejected in a subagent session', async (t) => {
   const h = await host(t)
   await assert.rejects(callSession(h, { enable: ['alpha'] }, 'child'), /mcp_subagents/)
-  assert.equal(h.assertCalls.length, 0)
   assert.deepEqual(enabledIn(h, 'child'), [])
 })
 
@@ -212,7 +224,6 @@ test('mcp_session rejects unknown servers and servers listed in both lists', asy
   const h = await host(t)
   await assert.rejects(callSession(h, { enable: ['nope'] }), /Неизвестные MCP-серверы: nope\. Доступны: alpha, beta/)
   await assert.rejects(callSession(h, { enable: ['alpha'], disable: ['alpha'] }), /одновременно/)
-  assert.equal(h.assertCalls.length, 0)
   assert.deepEqual(enabledIn(h, 'one'), [])
 })
 
@@ -224,7 +235,6 @@ test('an empty mcp_session call lists servers without changes', async (t) => {
     assert.match(content, /alpha: включён/)
     assert.match(content, /beta: выключен/)
   }
-  assert.equal(h.assertCalls.length, 0)
   assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
 })
 
