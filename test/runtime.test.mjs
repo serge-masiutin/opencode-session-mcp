@@ -19,6 +19,10 @@ async function host(t) {
   const histories = new Map()
   let transform
   const editor = { list: () => [...configurations], update: (name, change) => change(configurations.get(name)) }
+  let agentTransform
+  let agentReloads = 0
+  const agents = new Map([['build', { id: 'build', permissions: [] }]])
+  const agentEditor = { list: () => [...agents.values()], update: (id, change) => change(agents.get(id)) }
   const ctx = {
     location: { directory: '/fixture' },
     storage: { get: async (key) => storage.get(key), set: async (key, value) => storage.set(key, value) },
@@ -27,7 +31,10 @@ async function host(t) {
       reload: async () => transform(editor),
       list: async () => ({ data: [...configurations].map(([name, config]) => ({ name, status: { status: config.disabled ? 'disabled' : 'connected' } })) }),
     },
-    agent: { reload: async () => {}, transform: async (callback) => { callback({ list: () => [], update() {} }); return { dispose() {} } } },
+    agent: {
+      reload: async () => { agentReloads += 1 },
+      transform: async (callback) => { agentTransform = callback; callback(agentEditor); return { dispose() {} } },
+    },
     session: {
       list: async () => ({ data: [...sessions.values()].map((s) => structuredClone(s)), cursor: {} }),
       context: async ({ sessionID }) => histories.get(sessionID) ?? [],
@@ -40,8 +47,32 @@ async function host(t) {
   }
   const plugin = await setup(ctx, folder)
   t.after(() => plugin.cleanup())
-  return { ...plugin, configurations, sessions, hooks, tools, ctx, folder, histories }
+  return {
+    ...plugin, configurations, sessions, hooks, tools, ctx, folder, histories, agents,
+    agentReloads: () => agentReloads,
+    transformAgents: () => agentTransform(agentEditor),
+  }
 }
+
+test('catalog change does not reload agents', async (t) => {
+  const h = await host(t)
+  h.configurations.set('gamma', { disabled: false })
+  await h.ctx.mcp.reload()
+  assert.equal(h.agentReloads(), 0)
+})
+
+test('agent transform denies every server after the catalog loads', async (t) => {
+  const h = await host(t)
+  h.configurations.set('gamma', { disabled: false })
+  await h.ctx.mcp.reload()
+  h.agents.get('build').permissions = []
+  h.transformAgents()
+  const denied = h.agents.get('build').permissions.filter((r) => r.effect === 'deny')
+  assert.equal(denied.length, h.agents.get('build').permissions.length)
+  for (const server of ['alpha', 'beta', 'gamma']) {
+    assert.ok(denied.some((r) => r.action === `${server}_*`), `no deny rule for ${server}`)
+  }
+})
 
 test('project-enabled servers are disabled until a session explicitly enables them', async (t) => {
   const h = await host(t)

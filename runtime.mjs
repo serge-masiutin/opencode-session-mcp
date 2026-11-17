@@ -13,7 +13,12 @@ export class LocationMismatchError extends Error {}
 
 /**
  * MCP по сессиям.
- * - Всем агентам добавляется запрет на инструменты и ресурсы каждого MCP-сервера.
+ * - Основная изоляция — правила сессии: хук `prompt` перед каждым ответом модели пишет в permissions
+ *   сессии allow/deny для всех серверов, а `reconcileCatalog` обновляет их при смене каталога.
+ *   Правила сессии применяются после правил агента, последнее совпавшее побеждает.
+ * - Второй рубеж: всем агентам добавляется запрет на инструменты и ресурсы каждого MCP-сервера.
+ *   Он строится по текущему списку серверов, когда OpenCode сам пересобирает агентов. Плагин не вызывает
+ *   `ctx.agent.reload()`: тот публикует agent.updated без location, и Desktop теряет список агентов.
  * - `setEnabled` пишет разрешения в permissions сессии и подключает сервер. Подключение общее для
  *   каталога (location), но другие сессии его не видят: каталог Code Mode и <mcp_instructions>
  *   фильтруются по правам сессии.
@@ -53,8 +58,9 @@ export async function setup(ctx, logDir = LOG_DIR) {
     // обновляем правила уже существующих сессий, включая не открытые в этом окне.
     catalogReady = catalogReady.then(reconcileCatalog, reconcileCatalog)
     void catalogReady.catch((error) => logError('catalog.reconcile', error))
-    // Набор серверов изменился: перестроить запреты агентов. Не ждём, transform синхронный.
-    ctx.agent.reload().catch((error) => logError('agent.reload', error))
+    // ctx.agent.reload() здесь намеренно не вызывается: он вне контекста location публикует agent.updated
+    // без поля location, Desktop такое событие отбрасывает и теряет список агентов (anomalyco/opencode#63435).
+    // Изоляцию обеспечивают правила сессии из хука prompt; запреты в agent.transform — второй рубеж.
   }))
 
   registrations.push(await ctx.agent.transform((editor) => {
