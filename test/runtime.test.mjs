@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setup } from '../runtime.mjs'
 import { enabledServers } from '../rules.mjs'
 
-async function host(t) {
+async function host(t, { connectTimeoutMs, brokenLog = false, subscribe } = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'session-mcp-test-'))
   t.after(() => rm(folder, { recursive: true, force: true }))
   const configurations = new Map([['alpha', { disabled: false }], ['beta', { disabled: false }]])
@@ -43,12 +43,16 @@ async function host(t) {
       hook: async (name, callback) => { hooks.set(name, callback); return { dispose() {} } },
     },
     tool: { transform: async (callback) => { callback({ add: (tool) => tools.set(tool.name, tool) }); return { dispose() {} } } },
-    event: { subscribe: async function* ({ signal }) { await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true })) } },
+    event: { subscribe: subscribe ?? (async function* ({ signal }) { await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true })) }) },
   }
-  const plugin = await setup(ctx, folder)
+  // Путь к файлу вместо каталога: любая запись журнала падает.
+  const logDir = brokenLog ? join(folder, 'not-a-directory') : folder
+  if (brokenLog) await writeFile(logDir, '')
+  const plugin = await setup(ctx, logDir, { connectTimeoutMs })
   t.after(() => plugin.cleanup())
   return {
     ...plugin, configurations, sessions, hooks, tools, ctx, folder, histories, agents,
+    readLog: () => readFile(join(folder, 'plugin.log'), 'utf8'),
     agentReloads: () => agentReloads,
     transformAgents: () => agentTransform(agentEditor),
   }
@@ -189,4 +193,113 @@ test('prompt normalization and user toggles use the same permission queue', asyn
   release()
   await Promise.all([prompt, toggle])
   assert.deepEqual(enabledServers(h.sessions.get('fresh').permissions, ['alpha', 'beta']), ['alpha'])
+})
+
+const promptOf = (h, sessionID) => h.hooks.get('prompt')({ sessionID })
+
+test('a subagent does not hold a server: the root session does', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  await h.tools.get('mcp_subagents').execute({ servers: ['alpha'] }, { sessionID: 'one' })
+  await promptOf(h, 'child')
+  assert.deepEqual(enabledServers(h.sessions.get('child').permissions, ['alpha', 'beta']), ['alpha'])
+  await h.api.setEnabled('one', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('a grandchild is held by the root session', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  h.sessions.set('grandchild', { id: 'grandchild', parentID: 'child', location: { directory: '/fixture' }, permissions: [] })
+  await h.tools.get('mcp_subagents').execute({ servers: ['alpha'] }, { sessionID: 'one' })
+  await promptOf(h, 'child')
+  // Внук получает набор от child: тот сам должен включить alpha для него.
+  await h.tools.get('mcp_subagents').execute({ servers: ['alpha'] }, { sessionID: 'child' })
+  await promptOf(h, 'grandchild')
+  assert.deepEqual(enabledServers(h.sessions.get('grandchild').permissions, ['alpha', 'beta']), ['alpha'])
+  await h.api.setEnabled('one', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('a subagent holds its own server when the root session has it disabled', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('child', 'alpha', true)
+  await h.api.setEnabled('child', 'alpha', false)
+  await h.api.setEnabled('child', 'alpha', true)
+  h.histories.set('child', [{ type: 'user', id: 'started' }])
+  await promptOf(h, 'child')
+  assert.equal(h.configurations.get('alpha').disabled, false)
+  await h.api.setEnabled('child', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('a held server disabled in the catalog is reloaded once and connects', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  h.configurations.get('alpha').disabled = true
+  const reload = h.ctx.mcp.reload
+  let reloads = 0
+  h.ctx.mcp.reload = async () => { reloads += 1; return reload() }
+  await promptOf(h, 'one')
+  assert.equal(reloads, 1)
+  assert.equal(h.configurations.get('alpha').disabled, false)
+})
+
+test('connect timeout is logged and does not fail the prompt', async (t) => {
+  const h = await host(t, { connectTimeoutMs: 20 })
+  await h.api.setEnabled('one', 'alpha', true)
+  h.ctx.mcp.list = async () => ({ data: [{ name: 'alpha', status: { status: 'pending' } }] })
+  await promptOf(h, 'one')
+  assert.match(await h.readLog(), /connect\.timeout session=one pending=alpha/)
+})
+
+test('a failed reload rolls holders back and rethrows', async (t) => {
+  const h = await host(t)
+  const reload = h.ctx.mcp.reload
+  h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
+  await assert.rejects(h.api.setEnabled('one', 'alpha', true), /reload failed/)
+  h.ctx.mcp.reload = reload
+  // Без отката alpha осталась бы в holders и повторное включение не вызвало бы reload.
+  await h.api.setEnabled('one', 'alpha', true)
+  assert.equal(h.configurations.get('alpha').disabled, false)
+})
+
+test('a toggle-off during a prompt is not overridden by the prompt hold', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  const get = h.ctx.session.get
+  let release, entered
+  const blocked = new Promise((resolve) => { release = resolve })
+  const started = new Promise((resolve) => { entered = resolve })
+  let first = true
+  h.ctx.session.get = async (input) => {
+    const snapshot = await get(input)
+    if (input.sessionID === 'one' && first) { first = false; entered(); await blocked }
+    return snapshot
+  }
+  const prompt = promptOf(h, 'one')
+  await started
+  const toggle = h.api.setEnabled('one', 'alpha', false)
+  release()
+  await Promise.all([prompt, toggle])
+  assert.deepEqual(enabledServers(h.sessions.get('one').permissions, ['alpha', 'beta']), [])
+  assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('a failing log does not break release or the prompt hook', async (t) => {
+  const h = await host(t, { brokenLog: true })
+  await h.api.setEnabled('one', 'alpha', true)
+  await h.api.setEnabled('one', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, true)
+  await h.api.setEnabled('one', 'alpha', true)
+  await promptOf(h, 'one')
+  await h.tools.get('mcp_subagents').execute({ servers: ['alpha'] }, { sessionID: 'one' })
+  await promptOf(h, 'child')
+  assert.deepEqual(enabledServers(h.sessions.get('child').permissions, ['alpha', 'beta']), ['alpha'])
+})
+
+test('an event subscription that ends by itself is logged', async (t) => {
+  const h = await host(t, { subscribe: async function* () {} })
+  for (let i = 0; i < 50 && !(await h.readLog().catch(() => '')).includes('event.subscribe ended'); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.match(await h.readLog(), /ERROR event\.subscribe ended/)
 })

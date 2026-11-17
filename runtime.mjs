@@ -26,12 +26,14 @@ export class LocationMismatchError extends Error {}
  *
  * Возвращает API для RPC и cleanup.
  */
-export async function setup(ctx, logDir = LOG_DIR) {
+export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_TIMEOUT_MS } = {}) {
   const log = async (line) => {
     await mkdir(logDir, { recursive: true })
     await appendFile(join(logDir, 'plugin.log'), `${new Date().toISOString()} ${line}\n`)
   }
   const logError = (where, error) => log(`ERROR ${where}: ${error?.stack ?? error}`).catch(() => {})
+  // Заметка о уже выполненном действии: сбой журнала не должен ронять действие, он сам попадает в logError.
+  const note = (line) => log(line).catch((error) => logError('log', error))
   const registrations = []
   const listeners = new Set()
   const notify = (sessionID) => { for (const listener of listeners) listener(sessionID) }
@@ -73,10 +75,22 @@ export async function setup(ctx, logDir = LOG_DIR) {
     return new Map(result.data.map((server) => [server.name, server]))
   }
 
+  /** Делает сессию держателем серверов. Если reload не удался, возвращает holders к прежнему состоянию и пробрасывает ошибку. */
   async function hold(sessionID, names) {
-    const added = names.filter((name) => !holders.has(name))
+    const newServers = names.filter((name) => !holders.has(name))
+    const newPairs = names.filter((name) => !holders.get(name)?.has(sessionID))
     for (const name of names) holders.set(name, (holders.get(name) ?? new Set()).add(sessionID))
-    if (added.length > 0) await ctx.mcp.reload()
+    if (newServers.length === 0) return
+    try {
+      await ctx.mcp.reload()
+    } catch (error) {
+      for (const name of newPairs) {
+        const sessions = holders.get(name)
+        sessions?.delete(sessionID)
+        if (sessions?.size === 0) holders.delete(name)
+      }
+      throw error
+    }
   }
 
   /** Отпускает сервер; последний освободивший выключает его в каталоге, и процесс сервера завершается. */
@@ -86,17 +100,27 @@ export async function setup(ctx, logDir = LOG_DIR) {
     holders.delete(name)
     settledServers.delete(name)
     await ctx.mcp.reload()
-    await log(`released=${name}`)
+    await note(`released=${name}`)
   }
 
-  /** Включает серверы в каталоге и ждёт окончания подключения. */
-  async function connect(sessionID, names) {
-    await hold(sessionID, names)
-    const deadline = Date.now() + CONNECT_TIMEOUT_MS
+  /**
+   * Ждёт подключения серверов, которые уже удерживаются. По таймауту пишет в журнал и возвращает управление:
+   * модель ответит без этих инструментов, а статус виден в GUI.
+   */
+  async function waitConnected(sessionID, names) {
+    const deadline = Date.now() + connectTimeoutMs
+    let reloaded = false
     for (;;) {
       const current = await statuses()
+      // Сервер удерживается, но выключен в каталоге (reload упал или сервер выключили во встроенном /mcp).
+      if (!reloaded && names.some((name) => holders.has(name) && current.get(name)?.status.status === 'disabled')) {
+        reloaded = true
+        await ctx.mcp.reload()
+        continue
+      }
       const pending = names.filter((name) => ['pending', 'disabled'].includes(current.get(name)?.status.status))
       if (pending.length === 0 || Date.now() > deadline) {
+        if (pending.length > 0) await note(`connect.timeout session=${sessionID} pending=${pending.join(',')}`)
         const connected = names.filter((name) => current.get(name)?.status.status === 'connected')
         if (connected.some((name) => !settledServers.has(name))) {
           // Connected опережает обновление каталога инструментов OpenCode. Это касается
@@ -144,7 +168,7 @@ export async function setup(ctx, logDir = LOG_DIR) {
     const permissions = session.permissions ?? []
     const after = toggled(enabledServers(permissions, servers), server, enabled, servers)
     await ctx.session.update({ sessionID, permissions: withEnabled(permissions, after, servers) })
-    await log(`session=${sessionID} enabled=${after.join(',') || '-'}`).catch((error) => logError('set.log', error))
+    await note(`session=${sessionID} enabled=${after.join(',') || '-'}`)
     // Подключение идёт в фоне: статус придёт событием mcp.status.changed.
     if (enabled) await hold(sessionID, [server])
     else await release(sessionID, server)
@@ -209,6 +233,7 @@ export async function setup(ctx, logDir = LOG_DIR) {
     for await (const event of ctx.event.subscribe({ types: ['mcp.status.changed'], signal: events.signal })) {
       if (event.type === 'mcp.status.changed') { settledServers.clear(); notify(null) }
     }
+    if (!events.signal.aborted) await note('ERROR event.subscribe ended')
   })().catch((error) => { if (!events.signal.aborted) void logError('event.subscribe', error) })
 
   registrations.push(await ctx.tool.transform((editor) => {
@@ -255,22 +280,43 @@ export async function setup(ctx, logDir = LOG_DIR) {
     const permissions = withEnabled(session.permissions ?? [], granted, servers)
     await ctx.session.update({ sessionID: session.id, permissions })
     await ctx.storage.set(key, true)
-    await log(`subagent=${session.id} parent=${session.parentID} enabled=${granted.join(',')}`)
+    await note(`subagent=${session.id} parent=${session.parentID} enabled=${granted.join(',')}`)
     return permissions
+  }
+
+  /**
+   * Делает держателями серверы, включённые у сессии. Сервер сабагента держит корневая сессия, если он включён и у неё:
+   * тогда выключение в корне отключает сервер даже после сабагента. Иначе держит сама сессия.
+   * Вызывается внутри очереди сессии, чтобы промпт не перебил параллельное выключение.
+   */
+  async function holdForPrompt(session, enabled) {
+    if (enabled.length === 0) return
+    if (session.parentID === undefined || session.parentID === null) return hold(session.id, enabled)
+    let root = session
+    while (root.parentID !== undefined && root.parentID !== null) root = await ctx.session.get({ sessionID: root.parentID })
+    await serializeSession(root.id, async () => {
+      const rootEnabled = enabledServers((await ctx.session.get({ sessionID: root.id })).permissions ?? [], servers)
+      const byRoot = enabled.filter((name) => rootEnabled.includes(name))
+      const own = enabled.filter((name) => !rootEnabled.includes(name))
+      if (byRoot.length > 0) await hold(root.id, byRoot)
+      if (own.length > 0) await hold(session.id, own)
+    })
   }
 
   // Права сессии переживают перезапуск, а подключение — нет. Восстанавливаем его до ответа модели.
   registrations.push(await ctx.session.hook('prompt', async (event) => {
     try {
       await readyCatalog()
-      const enabled = await serializeSession(event.sessionID, async () => {
+      const { enabled, missing } = await serializeSession(event.sessionID, async () => {
         const session = await normalizeSession(event.sessionID)
-        return enabledServers(await grantSubagent(session), servers)
+        const enabled = enabledServers(await grantSubagent(session), servers)
+        const missing = enabled.filter((name) => !holders.has(name))
+        await holdForPrompt(session, enabled)
+        return { enabled, missing }
       })
-      const missing = enabled.filter((name) => !holders.has(name))
-      if (enabled.length > 0) await connect(event.sessionID, enabled)
+      if (enabled.length > 0) await waitConnected(event.sessionID, enabled)
       if (missing.length > 0) {
-        await log(`session=${event.sessionID} reconnected=${missing.join(',')}`)
+        await note(`session=${event.sessionID} reconnected=${missing.join(',')}`)
       }
     } catch (error) {
       await logError(`prompt session=${event.sessionID}`, error)

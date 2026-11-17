@@ -101,8 +101,7 @@ try {
   await until(async () => (await rpc('state', { sessionID: two })).output, (state) => state.servers.find((s) => s.name === 'alpha_child')?.status === 'connected')
   assert.deepEqual(await turn(one, 'PREFIX_ISOLATION'), ['tools.alpha.echo'])
   await rpc('set', { sessionID: one, server: 'alpha', enabled: false })
-  assert.equal((await rpc('state', { sessionID: childWith })).output.servers.find((s) => s.name === 'alpha').status, 'connected')
-  await rpc('set', { sessionID: childWith, server: 'alpha', enabled: false })
+  // Сервер сабагента держит корневая сессия: после её выключения сервер отключается, ребёнок его не удерживает.
   await until(async () => (await rpc('state', { sessionID: one })).output, (state) => state.servers.find((s) => s.name === 'alpha')?.status === 'disabled')
   await rpc('set', { sessionID: one, server: 'opencode_console', enabled: true })
   await until(async () => (await rpc('state', { sessionID: one })).output, (state) => state.servers.find((s) => s.name === 'opencode_console')?.status === 'connected')
