@@ -108,6 +108,16 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
   }
 
   /**
+   * Сервер удерживается, но выключен в каталоге (reload упал или сервер выключили во встроенном /mcp):
+   * `hold` не перезагружает серверы, у которых уже есть держатель. Возвращает true, если reload выполнен.
+   */
+  async function reloadIfHeldDisabled(names, current) {
+    if (!names.some((name) => holders.has(name) && current.get(name)?.status.status === 'disabled')) return false
+    await ctx.mcp.reload()
+    return true
+  }
+
+  /**
    * Ждёт подключения серверов, которые уже удерживаются. По таймауту пишет в журнал и возвращает управление:
    * модель ответит без этих инструментов, а статус виден в GUI.
    */
@@ -116,10 +126,8 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     let reloaded = false
     for (;;) {
       const current = await statuses()
-      // Сервер удерживается, но выключен в каталоге (reload упал или сервер выключили во встроенном /mcp).
-      if (!reloaded && names.some((name) => holders.has(name) && current.get(name)?.status.status === 'disabled')) {
+      if (!reloaded && await reloadIfHeldDisabled(names, current)) {
         reloaded = true
-        await ctx.mcp.reload()
         continue
       }
       const pending = names.filter((name) => ['pending', 'disabled'].includes(current.get(name)?.status.status))
@@ -197,6 +205,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
       const enabled = enabledServers(session.permissions ?? [], servers)
       if (!enabled.includes(server)) throw new ServerNotEnabledError(`MCP server is not enabled in this session: ${server}`)
       await holdForPrompt(session, [server])
+      await reloadIfHeldDisabled([server], await statuses())
       notify(sessionID)
       return { servers: describe(enabled, await statuses()) }
     })

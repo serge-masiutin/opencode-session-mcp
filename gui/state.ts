@@ -87,7 +87,17 @@ export function createSessionStates() {
      */
     async retry(target: Target, server: string) {
       await restore(target, server)
-      await target.server.client.mcp.connect({ server, location: target.location })
+      try {
+        await target.server.client.mcp.connect({ server, location: target.location })
+      } catch (error) {
+        // Ошибка connect обходит mutate: без перечитывания GUI остаётся на ответе restore до прихода события.
+        try {
+          await refresh(target)
+        } catch (refreshError) {
+          throw new AggregateError([error, refreshError], `${failureMessage(error)} Refresh failed: ${failureMessage(refreshError)}`)
+        }
+        throw error
+      }
     },
     /** Начинает OAuth-вход и возвращает адрес страницы входа. Как встроенный диалог MCP. */
     async signInUrl(target: Target, server: SessionServer): Promise<string> {

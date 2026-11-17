@@ -288,6 +288,15 @@ test('restore makes the session a holder and enables the server in the catalog',
   assert.equal(h.configurations.get('alpha').disabled, true)
 })
 
+test('restore reloads a held server that was disabled in the catalog and reports the connected status', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  h.configurations.get('alpha').disabled = true
+  const result = await h.api.restore('one', 'alpha')
+  assert.equal(h.configurations.get('alpha').disabled, false)
+  assert.equal(result.servers.find((server) => server.name === 'alpha').status, 'connected')
+})
+
 test('restore rejects unknown, not enabled and foreign-location requests', async (t) => {
   const h = await host(t)
   h.sessions.get('one').permissions = withEnabled([], ['alpha'], ['alpha', 'beta'])

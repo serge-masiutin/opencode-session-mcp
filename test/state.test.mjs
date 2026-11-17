@@ -72,6 +72,28 @@ test('restore stores the reply and retry does not call the built-in connect when
   assert.equal(states.get(restored.key).servers[0].enabled, true)
 })
 
+test('retry rereads the state and rethrows the original error when connect fails', async () => {
+  const failure = new Error('connect failed')
+  let reads = 0
+  const client = {
+    rpc: () => ({ restore: async () => state(false), state: async () => { reads++; return state(true) } }),
+    mcp: { connect: async () => { throw failure } },
+  }
+  const states = createSessionStates()
+  const session = target(client)
+  await assert.rejects(states.retry(session, 'server'), (error) => error === failure)
+  assert.equal(reads, 1)
+  assert.equal(states.get(session.key).servers[0].enabled, true)
+
+  const refreshFailure = new Error('refresh failed')
+  const broken = target({
+    rpc: () => ({ restore: async () => state(false), state: async () => { throw refreshFailure } }),
+    mcp: { connect: async () => { throw failure } },
+  }, 'broken')
+  await assert.rejects(states.retry(broken, 'server'), (error) =>
+    error instanceof AggregateError && error.errors[0] === failure && error.errors[1] === refreshFailure)
+})
+
 test('newer reads and mutations prevent stale replies, independently per session', async () => {
   const reads = []
   const writes = []
