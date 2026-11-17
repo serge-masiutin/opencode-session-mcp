@@ -357,19 +357,44 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
       })
     }
 
-    for (const name of disable) await setEnabled(sessionID, name, false)
-    for (const name of newlyEnabled) await setEnabled(sessionID, name, true)
-    if (newlyEnabled.length > 0) await waitConnected(sessionID, newlyEnabled)
+    const alreadyEnabled = enable.filter((name) => before.includes(name))
+    const disabled = []
+    const enabledNow = []
+    let current = null
+    try {
+      for (const name of disable) {
+        current = name
+        await setEnabled(sessionID, name, false)
+        disabled.push(name)
+      }
+      for (const name of newlyEnabled) {
+        current = name
+        await setEnabled(sessionID, name, true)
+        enabledNow.push(name)
+      }
+      // Права уже `allow`, но держателя может не быть (сбой подключения, перезапуск): возвращаем его без подтверждения.
+      for (const name of alreadyEnabled) {
+        current = name
+        await restore(sessionID, name)
+      }
+    } catch (cause) {
+      throw new Error(
+        `Сбой на сервере ${current}: ${cause instanceof Error ? cause.message : String(cause)}. ` +
+        `Уже выключены: ${disabled.join(', ') || 'нет'}. Уже включены: ${enabledNow.join(', ') || 'нет'}.`,
+        { cause },
+      )
+    }
+    const waited = [...newlyEnabled, ...alreadyEnabled]
+    if (waited.length > 0) await waitConnected(sessionID, waited)
 
     const after = enabledServers((await sessionInLocation(sessionID)).permissions ?? [], servers)
-    const touched = describe(after, await statuses()).filter((item) => newlyEnabled.includes(item.name) || disable.includes(item.name))
+    const touched = describe(after, await statuses()).filter((item) => waited.includes(item.name) || disable.includes(item.name))
     const lines = []
     if (newlyEnabled.length > 0) lines.push(`Включены: ${newlyEnabled.join(', ')}.`)
     if (disable.length > 0) lines.push(`Выключены: ${disable.join(', ')}.`)
-    const alreadyEnabled = enable.filter((name) => before.includes(name))
-    if (alreadyEnabled.length > 0) lines.push(`Уже были включены: ${alreadyEnabled.join(', ')}.`)
+    if (alreadyEnabled.length > 0) lines.push(`Уже были включены (подключение восстановлено): ${alreadyEnabled.join(', ')}.`)
     lines.push(formatServers(touched))
-    if (newlyEnabled.length > 0) lines.push('Инструменты подключённых серверов появятся в каталоге сессии после подключения; в этом ответе их наличие не проверено.')
+    if (waited.length > 0) lines.push('Инструменты подключённых серверов появятся в каталоге сессии после подключения; в этом ответе их наличие не проверено.')
     return lines.join('\n')
   }
 

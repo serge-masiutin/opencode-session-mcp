@@ -139,9 +139,45 @@ test('disabling and re-enabling an already enabled server needs no confirmation'
   const { content } = await callSession(h, { enable: ['alpha'], disable: ['beta'] })
   assert.equal(h.assertCalls.length, 0)
   assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
-  assert.match(content, /Уже были включены: alpha/)
+  assert.match(content, /Уже были включены.*: alpha/)
   assert.match(content, /Выключены: beta/)
   assert.equal(h.configurations.get('beta').disabled, true)
+})
+
+test('re-enabling an allowed server without a holder restores it without confirmation', async (t) => {
+  const h = await host(t)
+  const reload = h.ctx.mcp.reload
+  h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
+  await assert.rejects(callSession(h, { enable: ['alpha'] }), /reload failed/)
+  h.ctx.mcp.reload = reload
+  // Права остались allow, держателя нет: сервер выключен в каталоге.
+  assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
+  assert.equal(h.configurations.get('alpha').disabled, true)
+  h.assertCalls.length = 0
+  const { content } = await callSession(h, { enable: ['alpha'] })
+  assert.equal(h.assertCalls.length, 0)
+  assert.equal(h.configurations.get('alpha').disabled, false)
+  assert.match(content, /Уже были включены.*: alpha/)
+  assert.match(content, /alpha: включён, connected/)
+})
+
+test('a failure in the middle of mcp_session reports what was applied and keeps the cause', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('one', 'alpha', true)
+  const update = h.ctx.session.update
+  let calls = 0
+  h.ctx.session.update = async (input) => {
+    calls += 1
+    if (calls === 2) throw new Error('update failed')
+    return update(input)
+  }
+  await assert.rejects(callSession(h, { disable: ['alpha'], enable: ['beta'] }), (error) => {
+    assert.match(error.message, /Сбой на сервере beta: update failed/)
+    assert.match(error.message, /Уже выключены: alpha/)
+    assert.match(error.message, /Уже включены: нет/)
+    assert.equal(error.cause.message, 'update failed')
+    return true
+  })
 })
 
 test('only servers that are actually being enabled are confirmed', async (t) => {
