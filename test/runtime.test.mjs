@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setup } from '../runtime.mjs'
+import { LocationMismatchError, ServerNotEnabledError, UnknownServerError, setup } from '../runtime.mjs'
 import { enabledServers, withEnabled } from '../rules.mjs'
 
 async function host(t, { connectTimeoutMs, brokenLog = false, subscribe } = {}) {
@@ -272,6 +272,31 @@ test('a held server disabled in the catalog is reloaded once and connects', asyn
   await promptOf(h, 'one')
   assert.equal(reloads, 1)
   assert.equal(h.configurations.get('alpha').disabled, false)
+})
+
+test('restore makes the session a holder and enables the server in the catalog', async (t) => {
+  const h = await host(t)
+  h.sessions.get('one').permissions = withEnabled([], ['alpha'], ['alpha', 'beta'])
+  // После перезапуска держателей нет: каталог держит сервер выключенным.
+  await h.ctx.mcp.reload()
+  assert.equal(h.configurations.get('alpha').disabled, true)
+  const result = await h.api.restore('one', 'alpha')
+  assert.equal(h.configurations.get('alpha').disabled, false)
+  assert.equal(result.servers.find((server) => server.name === 'alpha').enabled, true)
+  // Держатель учтён: выключение в той же сессии отключает сервер.
+  await h.api.setEnabled('one', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('restore rejects unknown, not enabled and foreign-location requests', async (t) => {
+  const h = await host(t)
+  h.sessions.get('one').permissions = withEnabled([], ['alpha'], ['alpha', 'beta'])
+  await assert.rejects(h.api.restore('one', 'unknown'), UnknownServerError)
+  await assert.rejects(h.api.restore('one', 'beta'), ServerNotEnabledError)
+  assert.equal(h.configurations.get('beta').disabled, true)
+  h.sessions.get('one').location = { directory: '/elsewhere' }
+  await assert.rejects(h.api.restore('one', 'alpha'), LocationMismatchError)
+  assert.equal(h.configurations.get('alpha').disabled, true)
 })
 
 test('connect timeout is logged and does not fail the prompt', async (t) => {

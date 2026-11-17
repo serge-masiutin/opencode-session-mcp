@@ -10,6 +10,7 @@ const CATALOG_SETTLE_MS = 500
 
 export class UnknownServerError extends Error {}
 export class LocationMismatchError extends Error {}
+export class ServerNotEnabledError extends Error {}
 
 /**
  * MCP по сессиям.
@@ -184,6 +185,23 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     return serializeSession(sessionID, () => applyEnabled(sessionID, server, enabled))
   }
 
+  /**
+   * Возвращает держателя серверу, включённому в правах сессии: после перезапуска `holders` пуст, и каталог
+   * держит сервер выключенным. Подключения не ждёт: статус придёт событием, как у `setEnabled`.
+   */
+  async function restore(sessionID, server) {
+    await readyCatalog()
+    if (!servers.includes(server)) throw new UnknownServerError(`Unknown MCP server: ${server}`)
+    return serializeSession(sessionID, async () => {
+      const session = await sessionInLocation(sessionID)
+      const enabled = enabledServers(session.permissions ?? [], servers)
+      if (!enabled.includes(server)) throw new ServerNotEnabledError(`MCP server is not enabled in this session: ${server}`)
+      await holdForPrompt(session, [server])
+      notify(sessionID)
+      return { servers: describe(enabled, await statuses()) }
+    })
+  }
+
   function serializeSession(sessionID, action) {
     const previous = sessionQueues.get(sessionID) ?? Promise.resolve()
     const next = previous.catch(() => {}).then(action)
@@ -339,6 +357,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     api: {
       state,
       setEnabled,
+      restore,
       onChange(listener) {
         listeners.add(listener)
         return () => listeners.delete(listener)

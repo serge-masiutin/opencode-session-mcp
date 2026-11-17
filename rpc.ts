@@ -59,6 +59,7 @@ const state = {
 const errors = {
   unknown_server: { type: 'object', additionalProperties: false },
   unavailable: { type: 'object', additionalProperties: false },
+  not_enabled: { type: 'object', additionalProperties: false },
 } as const
 
 /** MCP-серверы, видимые конкретной сессии. Источник правды — права сессии на сервере OpenCode. */
@@ -73,6 +74,11 @@ export const SessionMcp = Rpc.define({
       input: strictInput<{ sessionID: string; server: string; enabled: boolean }>({
         sessionID: isSessionID, server: isServerName, enabled: (value) => typeof value === 'boolean',
       }),
+      output: state, errors,
+    },
+    /** Делает сессию держателем сервера, уже включённого в её правах. */
+    restore: {
+      input: strictInput<{ sessionID: string; server: string }>({ sessionID: isSessionID, server: isServerName }),
       output: state, errors,
     },
   },

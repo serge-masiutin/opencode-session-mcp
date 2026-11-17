@@ -80,7 +80,7 @@ export function SessionMcpDialog(props: Props) {
     if (acting()[server.name]) return
     setActing((current) => ({ ...current, [server.name]: true }))
     try {
-      if (action === 'retry') await states.connect(target, server.name)
+      if (action === 'retry') await states.retry(target, server.name)
       else ctx.system.openExternal(await states.signInUrl(target, server))
     } catch (cause) {
       ctx.toast.show({ variant: 'error', title: ctx.t(`${action}.failed`, { name: server.name }), description: failureMessage(cause) })

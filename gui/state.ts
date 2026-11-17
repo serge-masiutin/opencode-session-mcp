@@ -49,31 +49,44 @@ export function createSessionStates() {
     if (!signal?.aborted && generations.get(target.key) === current && read === current.read && mutation === current.mutation) store(target, result)
   }
 
+  /** Мутация состояния сессии: устаревший ответ отбрасывается, после ошибки состояние перечитывается. */
+  async function mutate(target: Target, call: () => Promise<unknown>) {
+    const current = generation(target)
+    const mutation = ++current.mutation
+    ++current.read
+    try {
+      const result = await call()
+      if (generations.get(target.key) === current && mutation === current.mutation) {
+        ++current.read
+        store(target, result)
+      }
+    } catch (error) {
+      if (generations.get(target.key) !== current) throw error
+      try {
+        await refresh(target)
+      } catch (refreshError) {
+        throw new AggregateError([error, refreshError], `${failureMessage(error)} Refresh failed: ${failureMessage(refreshError)}`)
+      }
+      throw error
+    }
+  }
+
+  /** Делает сессию держателем сервера, включённого в её правах: лечит сервер, выключенный в каталоге после перезапуска. */
+  const restore = (target: Target, server: string) =>
+    mutate(target, () => rpc(target).restore({ sessionID: target.id, server }, { location: target.location }))
+
   return {
     get: (key: string): SessionMcpState | undefined => states[key],
     refresh,
-    async set(target: Target, server: string, enabled: boolean) {
-      const current = generation(target)
-      const mutation = ++current.mutation
-      ++current.read
-      try {
-        const result = await rpc(target).set({ sessionID: target.id, server, enabled }, { location: target.location })
-        if (generations.get(target.key) === current && mutation === current.mutation) {
-          ++current.read
-          store(target, result)
-        }
-      } catch (error) {
-        if (generations.get(target.key) !== current) throw error
-        try {
-          await refresh(target)
-        } catch (refreshError) {
-          throw new AggregateError([error, refreshError], `${failureMessage(error)} Refresh failed: ${failureMessage(refreshError)}`)
-        }
-        throw error
-      }
-    },
-    /** Подключает сервер в каталоге сессии: повтор после ошибки или после выключения во встроенном /mcp. */
-    async connect(target: Target, server: string) {
+    set: (target: Target, server: string, enabled: boolean) =>
+      mutate(target, () => rpc(target).set({ sessionID: target.id, server, enabled }, { location: target.location })),
+    restore,
+    /**
+     * Повтор после ошибки: сначала плагин становится держателем, затем встроенный connect. Сервер уже включён
+     * в каталоге и упал; плагин переподключить его не может, в SDK плагина есть только mcp.list и mcp.reload.
+     */
+    async retry(target: Target, server: string) {
+      await restore(target, server)
       await target.server.client.mcp.connect({ server, location: target.location })
     },
     /** Начинает OAuth-вход и возвращает адрес страницы входа. Как встроенный диалог MCP. */

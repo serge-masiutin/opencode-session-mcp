@@ -26,7 +26,7 @@ export default Plugin.define({
       })
       refresh()
       onCleanup(states.watch(target, refresh, lifetime.signal))
-      // Сервер включён в сессии, но выключен в каталоге (например, во встроенном /mcp): подключаем снова.
+      // Сервер включён в сессии, но выключен в каталоге (например, после перезапуска): плагин снова становится держателем.
       // Один запрос на сервер, пока статус не сменится.
       const healing = new Set<string>()
       createEffect(() => {
@@ -34,7 +34,7 @@ export default Plugin.define({
           if (!server.enabled || server.status !== 'disabled') { healing.delete(server.name); continue }
           if (healing.has(server.name)) continue
           healing.add(server.name)
-          states.connect(target, server.name).catch((cause: unknown) => ctx.toast.show({
+          states.restore(target, server.name).catch((cause: unknown) => ctx.toast.show({
             variant: 'error', title: ctx.t('retry.failed', { name: server.name }), description: failureMessage(cause),
           }))
         }
@@ -44,7 +44,7 @@ export default Plugin.define({
     const open = (target: Target) => ctx.dialogs.open((dialog) =>
       <SessionMcpDialog ctx={ctx} target={target} states={states} />)
     const act = (target: Target, server: SessionServer, action: 'signIn' | 'retry') => void (action === 'retry'
-      ? states.connect(target, server.name)
+      ? states.retry(target, server.name)
       : states.signInUrl(target, server).then((url) => ctx.system.openExternal(url))
     ).catch((cause: unknown) => ctx.toast.show({
       variant: 'error', title: ctx.t(`${action}.failed`, { name: server.name }), description: failureMessage(cause),

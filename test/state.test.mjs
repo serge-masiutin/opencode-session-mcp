@@ -25,6 +25,7 @@ test('target follows a replaced client and detects the replacement for subscript
   const client = (name) => ({
     rpc: () => ({
       state: async () => { calls.push(`${name}:state`); return state(true) },
+      restore: async () => { calls.push(`${name}:restore`); return state(true) },
       events: { on: () => { calls.push(`${name}:watch`); return () => {} } },
     }),
     mcp: { connect: async () => { calls.push(`${name}:connect`) } },
@@ -45,9 +46,30 @@ test('target follows a replaced client and detects the replacement for subscript
   assert.equal(sameTarget(next, targetOf(session)), true)
   states.watch(next, () => {}, new AbortController().signal)
   await states.refresh(old)
-  await states.connect(old, 'server')
+  await states.retry(old, 'server')
   assert.equal(await states.signInUrl(old, { name: 'server', integrationID: 'integration' }), 'https://example.com')
-  assert.deepEqual(calls, ['old:watch', 'new:watch', 'new:state', 'new:connect', 'new:get', 'new:oauth'])
+  assert.deepEqual(calls, ['old:watch', 'new:watch', 'new:state', 'new:restore', 'new:connect', 'new:get', 'new:oauth'])
+})
+
+test('restore stores the reply and retry does not call the built-in connect when restore fails', async () => {
+  const failure = new Error('not enabled')
+  let connects = 0
+  const client = {
+    rpc: () => ({ restore: async () => { throw failure }, state: async () => state(false) }),
+    mcp: { connect: async () => { connects++ } },
+  }
+  const states = createSessionStates()
+  const session = target(client)
+  await assert.rejects(states.retry(session, 'server'), (error) => error === failure)
+  assert.equal(connects, 0)
+
+  const restored = target(rpcClient({ restore: async (input, options) => {
+    assert.deepEqual(input, { sessionID: 'ses_a', server: 'server' })
+    assert.deepEqual(options, { location: { directory: '/project' } })
+    return state(true)
+  } }), 'restored')
+  await states.restore(restored, 'server')
+  assert.equal(states.get(restored.key).servers[0].enabled, true)
 })
 
 test('newer reads and mutations prevent stale replies, independently per session', async () => {
