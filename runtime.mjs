@@ -378,11 +378,26 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
         await restore(sessionID, name)
       }
     } catch (cause) {
-      throw new Error(
-        `Сбой на сервере ${current}: ${cause instanceof Error ? cause.message : String(cause)}. ` +
-        `Уже выключены: ${disabled.join(', ') || 'нет'}. Уже включены: ${enabledNow.join(', ') || 'нет'}.`,
-        { cause },
-      )
+      // Права `current` пишутся до hold/release, а reload может упасть позже: перечитываем фактическое состояние.
+      let actual
+      let rereadError
+      try {
+        actual = enabledServers((await sessionInLocation(sessionID)).permissions ?? [], servers)
+      } catch (error) {
+        rereadError = error
+      }
+      const reason = cause instanceof Error ? cause.message : String(cause)
+      const base = `Сбой на сервере ${current}: ${reason}. ` +
+        `Права на ${current} могли быть применены, а подключение не выполнено. ` +
+        `Выключены до сбоя: ${disabled.join(', ') || 'нет'}. Включены до сбоя: ${enabledNow.join(', ') || 'нет'}.`
+      if (rereadError !== undefined) {
+        throw new AggregateError(
+          [cause, rereadError],
+          `${base} Фактические права сессии перечитать не удалось: ${rereadError instanceof Error ? rereadError.message : String(rereadError)}.`,
+          { cause },
+        )
+      }
+      throw new Error(`${base} Сейчас включены в правах сессии: ${actual.join(', ') || 'нет'}.`, { cause })
     }
     const waited = [...newlyEnabled, ...alreadyEnabled]
     if (waited.length > 0) await waitConnected(sessionID, waited)
@@ -392,7 +407,7 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     const lines = []
     if (newlyEnabled.length > 0) lines.push(`Включены: ${newlyEnabled.join(', ')}.`)
     if (disable.length > 0) lines.push(`Выключены: ${disable.join(', ')}.`)
-    if (alreadyEnabled.length > 0) lines.push(`Уже были включены (подключение восстановлено): ${alreadyEnabled.join(', ')}.`)
+    if (alreadyEnabled.length > 0) lines.push(`Уже были включены, подключение проверено: ${alreadyEnabled.join(', ')}.`)
     lines.push(formatServers(touched))
     if (waited.length > 0) lines.push('Инструменты подключённых серверов появятся в каталоге сессии после подключения; в этом ответе их наличие не проверено.')
     return lines.join('\n')

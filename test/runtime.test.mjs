@@ -173,11 +173,25 @@ test('a failure in the middle of mcp_session reports what was applied and keeps 
   }
   await assert.rejects(callSession(h, { disable: ['alpha'], enable: ['beta'] }), (error) => {
     assert.match(error.message, /Сбой на сервере beta: update failed/)
-    assert.match(error.message, /Уже выключены: alpha/)
-    assert.match(error.message, /Уже включены: нет/)
+    assert.match(error.message, /Выключены до сбоя: alpha/)
+    assert.match(error.message, /Включены до сбоя: нет/)
+    assert.match(error.message, /Сейчас включены в правах сессии: нет/)
     assert.equal(error.cause.message, 'update failed')
     return true
   })
+})
+
+test('a reload failure after permissions were written reports the server as actually enabled', async (t) => {
+  const h = await host(t)
+  h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
+  await assert.rejects(callSession(h, { enable: ['alpha'] }), (error) => {
+    assert.match(error.message, /Сбой на сервере alpha: reload failed/)
+    assert.match(error.message, /могли быть применены, а подключение не выполнено/)
+    assert.match(error.message, /Сейчас включены в правах сессии: alpha/)
+    assert.equal(error.cause.message, 'reload failed')
+    return true
+  })
+  assert.deepEqual(enabledIn(h, 'one'), ['alpha'])
 })
 
 test('only servers that are actually being enabled are confirmed', async (t) => {
