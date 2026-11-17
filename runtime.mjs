@@ -75,16 +75,19 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
     return new Map(result.data.map((server) => [server.name, server]))
   }
 
-  /** Делает сессию держателем серверов. Если reload не удался, возвращает holders к прежнему состоянию и пробрасывает ошибку. */
+  /**
+   * Делает сессию держателем серверов. Reload нужен только для серверов без держателей.
+   * Если он не удался, откатывается только удержание этих новых серверов: серверы, уже включённые другими
+   * сессиями, reload не затрагивал, и держатель у них остаётся. Ошибка пробрасывается.
+   */
   async function hold(sessionID, names) {
     const newServers = names.filter((name) => !holders.has(name))
-    const newPairs = names.filter((name) => !holders.get(name)?.has(sessionID))
     for (const name of names) holders.set(name, (holders.get(name) ?? new Set()).add(sessionID))
     if (newServers.length === 0) return
     try {
       await ctx.mcp.reload()
     } catch (error) {
-      for (const name of newPairs) {
+      for (const name of newServers) {
         const sessions = holders.get(name)
         sessions?.delete(sessionID)
         if (sessions?.size === 0) holders.delete(name)
@@ -287,6 +290,11 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
   /**
    * Делает держателями серверы, включённые у сессии. Сервер сабагента держит корневая сессия, если он включён и у неё:
    * тогда выключение в корне отключает сервер даже после сабагента. Иначе держит сама сессия.
+   *
+   * Контракт ветки `own`: сабагент остаётся держателем, пока сервер не выключат в этой дочерней сессии
+   * или пока он не перейдёт в `byRoot` (корень включил его снова): тогда собственный держатель снимается
+   * без reload, потому что сервер держит корень. Хуков удаления или завершения сессии в SDK 2.2.0 нет,
+   * поэтому завершённый сабагент своего удержания не отпускает.
    * Вызывается внутри очереди сессии, чтобы промпт не перебил параллельное выключение.
    */
   async function holdForPrompt(session, enabled) {
@@ -298,7 +306,10 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
       const rootEnabled = enabledServers((await ctx.session.get({ sessionID: root.id })).permissions ?? [], servers)
       const byRoot = enabled.filter((name) => rootEnabled.includes(name))
       const own = enabled.filter((name) => !rootEnabled.includes(name))
-      if (byRoot.length > 0) await hold(root.id, byRoot)
+      if (byRoot.length > 0) {
+        await hold(root.id, byRoot)
+        for (const name of byRoot) holders.get(name).delete(session.id)
+      }
       if (own.length > 0) await hold(session.id, own)
     })
   }

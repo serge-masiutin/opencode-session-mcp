@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setup } from '../runtime.mjs'
-import { enabledServers } from '../rules.mjs'
+import { enabledServers, withEnabled } from '../rules.mjs'
 
 async function host(t, { connectTimeoutMs, brokenLog = false, subscribe } = {}) {
   const folder = await mkdtemp(join(tmpdir(), 'session-mcp-test-'))
@@ -231,6 +231,35 @@ test('a subagent holds its own server when the root session has it disabled', as
   assert.equal(h.configurations.get('alpha').disabled, false)
   await h.api.setEnabled('child', 'alpha', false)
   assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('a subagent own holder is released when the root session enables the server', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('child', 'alpha', true)
+  h.histories.set('child', [{ type: 'user', id: 'started' }])
+  await promptOf(h, 'child') // корень выключил alpha: держит сабагент
+  await h.api.setEnabled('one', 'alpha', true)
+  await promptOf(h, 'child') // alpha у корня включён: держит корень, запись сабагента снимается
+  await h.api.setEnabled('one', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, true)
+})
+
+test('a failed reload keeps holders of servers that were already enabled by other sessions', async (t) => {
+  const h = await host(t)
+  await h.api.setEnabled('two', 'alpha', true)
+  h.sessions.get('one').permissions = withEnabled([], ['alpha', 'beta'], ['alpha', 'beta'])
+  const reload = h.ctx.mcp.reload
+  h.ctx.mcp.reload = async () => { throw new Error('reload failed') }
+  await assert.rejects(promptOf(h, 'one'), /reload failed/)
+  h.ctx.mcp.reload = reload
+  // Держатель one у alpha сохранился, поэтому выключение в two не отключает alpha.
+  await h.api.setEnabled('two', 'alpha', false)
+  assert.equal(h.configurations.get('alpha').disabled, false)
+  // Держатель one у beta откатился: повторный промпт снова вызывает reload.
+  let reloads = 0
+  h.ctx.mcp.reload = async () => { reloads += 1; return reload() }
+  await promptOf(h, 'one')
+  assert.equal(reloads, 1)
 })
 
 test('a held server disabled in the catalog is reloaded once and connects', async (t) => {
