@@ -1,7 +1,7 @@
 import { appendFile, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { defaultDenyRules, enabledServers, toggled, validateServers, withEnabled } from './rules.mjs'
+import { ENABLE_ACTION, defaultDenyRules, enableConfirmationRule, enabledServers, toggled, validateServers, withEnabled } from './rules.mjs'
 
 const LOG_DIR = join(homedir(), '.local/share/opencode/session-mcp')
 const CONNECT_TIMEOUT_MS = 60_000
@@ -68,7 +68,8 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
 
   registrations.push(await ctx.agent.transform((editor) => {
     const deny = defaultDenyRules(servers)
-    for (const agent of editor.list()) editor.update(agent.id, (draft) => { draft.permissions.push(...deny) })
+    // Правило ask идёт последним: широкие allow агента (`* *`) иначе пропустили бы включение без вопроса.
+    for (const agent of editor.list()) editor.update(agent.id, (draft) => { draft.permissions.push(...deny, enableConfirmationRule()) })
   }))
 
   async function statuses() {
@@ -286,13 +287,91 @@ export async function setup(ctx, logDir = LOG_DIR, { connectTimeoutMs = CONNECT_
         const unavailable = requested.filter((name) => !available.includes(name))
         if (unavailable.length > 0) {
           throw new Error(`Недоступны в этой сессии: ${unavailable.join(', ')}. Доступны: ${available.join(', ') || 'нет'}. `
-            + 'Включить MCP может только пользователь в окне /mcp-session.')
+            + 'Включить MCP можно инструментом mcp_session (после подтверждения пользователя) или в окне /mcp-session.')
         }
         subagentServers.set(context.sessionID, servers.filter((name) => requested.includes(name)))
         return { content: requested.length > 0 ? `Следующие сабагенты получат MCP: ${requested.join(', ')}.` : 'Следующие сабагенты будут без MCP.' }
       },
     })
+    editor.add({
+      name: 'mcp_session',
+      options: { codemode: false },
+      description: 'Включить или выключить MCP-серверы в твоей сессии. Вызывай, когда пользователь попросил включить или выключить MCP, '
+        + 'а также когда задаче нужен сервер, которого нет в каталоге инструментов: в этом случае сначала спроси пользователя. '
+        + 'Включение требует подтверждения пользователя: OpenCode покажет ему запрос, и без согласия сервер не включится. Выключение подтверждения не требует. '
+        + 'Вызов без enable и disable (или с пустыми списками) ничего не меняет и возвращает все серверы с состоянием: так узнают доступные имена. '
+        + 'Работает только в корневой сессии; сабагентам MCP выдаёт родитель через mcp_subagents.',
+      input: {
+        type: 'object',
+        properties: {
+          enable: { type: 'array', items: { type: 'string', minLength: 1 }, uniqueItems: true },
+          disable: { type: 'array', items: { type: 'string', minLength: 1 }, uniqueItems: true },
+        },
+        additionalProperties: false,
+      },
+      execute: async ({ enable = [], disable = [] }, context) => ({ content: await changeSessionServers(context, enable, disable) }),
+    })
   }))
+
+  function formatStatus({ status, error }) {
+    const withError = error ? `${status} (${error})` : status
+    if (status === 'needs_auth') return `${withError}; попроси пользователя войти в окне /mcp-session или во встроенном /mcp`
+    return withError
+  }
+
+  function formatServers(items) {
+    return items.map((item) => `- ${item.name}: ${item.enabled ? 'включён' : 'выключен'}, ${formatStatus(item)}`).join('\n')
+  }
+
+  /**
+   * Реализация `mcp_session`. Подтверждение пользователя запрашивается до очереди сессии, чтобы ожидание ответа
+   * не блокировало другие переключения. Отказ `permission.assert` пробрасывается как есть.
+   */
+  async function changeSessionServers(context, enable, disable) {
+    await readyCatalog()
+    const { sessionID } = context
+    const session = await sessionInLocation(sessionID)
+    if (session.parentID !== undefined && session.parentID !== null) {
+      throw new Error('mcp_session работает только в корневой сессии. MCP сабагентам выдаёт родитель через mcp_subagents.')
+    }
+    const unknown = [...enable, ...disable].filter((name) => !servers.includes(name))
+    if (unknown.length > 0) {
+      throw new Error(`Неизвестные MCP-серверы: ${unknown.join(', ')}. Доступны: ${servers.join(', ') || 'нет'}.`)
+    }
+    const both = enable.filter((name) => disable.includes(name))
+    if (both.length > 0) throw new Error(`Серверы одновременно в enable и disable: ${both.join(', ')}.`)
+
+    const before = enabledServers(session.permissions ?? [], servers)
+    if (enable.length === 0 && disable.length === 0) {
+      return `Серверы MCP в этой сессии:\n${formatServers(describe(before, await statuses()))}`
+    }
+
+    const newlyEnabled = enable.filter((name) => !before.includes(name))
+    if (newlyEnabled.length > 0) {
+      await ctx.permission.assert({
+        sessionID,
+        agent: context.agent,
+        action: ENABLE_ACTION,
+        resources: newlyEnabled,
+        source: { type: 'tool', messageID: context.messageID, id: context.id },
+      })
+    }
+
+    for (const name of disable) await setEnabled(sessionID, name, false)
+    for (const name of newlyEnabled) await setEnabled(sessionID, name, true)
+    if (newlyEnabled.length > 0) await waitConnected(sessionID, newlyEnabled)
+
+    const after = enabledServers((await sessionInLocation(sessionID)).permissions ?? [], servers)
+    const touched = describe(after, await statuses()).filter((item) => newlyEnabled.includes(item.name) || disable.includes(item.name))
+    const lines = []
+    if (newlyEnabled.length > 0) lines.push(`Включены: ${newlyEnabled.join(', ')}.`)
+    if (disable.length > 0) lines.push(`Выключены: ${disable.join(', ')}.`)
+    const alreadyEnabled = enable.filter((name) => before.includes(name))
+    if (alreadyEnabled.length > 0) lines.push(`Уже были включены: ${alreadyEnabled.join(', ')}.`)
+    lines.push(formatServers(touched))
+    if (newlyEnabled.length > 0) lines.push('Инструменты подключённых серверов появятся в каталоге сессии после подключения; в этом ответе их наличие не проверено.')
+    return lines.join('\n')
+  }
 
   /** Первый промпт сабагента: выдать набор MCP, выбранный родителем. Возвращает права сессии. */
   async function grantSubagent(session) {
