@@ -19,7 +19,7 @@
     "test:gui": "vite --config test/gui/vite.config.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.2.0"
+    "@opencode/plugin": "2.5.1"
   },
   "devDependencies": {
     "@types/node": "22.20.5",
